@@ -1815,7 +1815,15 @@ const store = {
    inactive; it POSTs the same message shape to a future /api/notify endpoint
    that will hold the Resend API key server-side and send for real. Every
    message also carries the library's branding (libraryName and logoUrl,
-   stamped in deliver below) for the endpoint's branded HTML part. */
+   stamped in deliver below) for the endpoint's branded HTML part.
+   Role-specific emails (Dec 2, 2026, David's direction): every transaction
+   email is composed separately for each role in the transaction. The
+   borrower and the lender each get their own email, addressed to them by
+   name, written from their side of the transaction (a confirmation for
+   the person requesting, and a confirmation for the lender), sent only
+   to that person. Nobody is copied on the other role's email, so a
+   lender never receives a note that greets the borrower, and the
+   borrower never receives the lender's copy. */
 const EMAIL_OUTBOX_KEY = "valentine-tool-library-email-outbox";
 const notify = (() => {
   function loadOutbox() {
@@ -1824,10 +1832,41 @@ const notify = (() => {
       return Array.isArray(parsed) ? parsed : [];
     } catch (e) { return []; }
   }
-  function composeBorrowRequestEmail(d) {
+  /* One transaction, two emails: the lender's version asks them to
+     review the request, and the borrower's version confirms their
+     request was sent. Each is addressed to its own reader by name. */
+  function composeBorrowRequestEmail(d, party) {
     const base = d.siteUrl || (window.location.origin + window.location.pathname);
+    const lenderEmail = d.ownerEmail || d.to || "";
+    const borrowerEmail = d.borrowerEmail || (d.borrowerContact && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(d.borrowerContact).trim()) ? String(d.borrowerContact).trim() : "");
+    if (party === "borrower") {
+      const lines = [
+        "Hello " + d.borrowerName + ",",
+        "",
+        "Your request to borrow " + d.toolName + " from the " + libraryLabel() + " has been sent to " + (d.ownerName || "the lender") + ". This email confirms your request.",
+        "",
+        "Pickup date: " + d.startDate
+      ];
+      if (d.pickupLabel) {
+        lines.push("Pickup window you picked: " + d.pickupLabel);
+      }
+      lines.push(
+        "Return by: " + d.endDate,
+        "",
+        "Your request: " + base + "?request=" + d.requestId,
+        "Next, the lender reviews it and, if they approve, sets the exact pickup time and place inside the window you picked. We will email you the pickup details then.",
+        "",
+        librarySignoff()
+      );
+      return {
+        to: borrowerEmail,
+        cc: "",
+        subject: libraryLabel() + ": your request for " + d.toolName + " has been sent",
+        body: lines.join("\n")
+      };
+    }
     const lines = [
-      "Hello,",
+      "Hello " + (d.ownerName || "member") + ",",
       "",
       d.borrowerName + " would like to borrow your " + d.toolName + " from the " + libraryLabel() + ".",
       "",
@@ -1845,7 +1884,7 @@ const notify = (() => {
       librarySignoff()
     );
     return {
-      to: d.to,
+      to: lenderEmail,
       cc: "",
       subject: libraryLabel() + ": borrow request for " + d.toolName,
       body: lines.join("\n")
@@ -1854,19 +1893,21 @@ const notify = (() => {
   /* Add to calendar (Nov 14, 2026): the approval and checked-out
      emails carry the confirmed pickup's calendar links in the body
      and the same event as an .ics attachment, built by the calendar
-     helpers near fmtPickupMoment. These emails are written to the
-     borrower (the lender is copied), so the event description names
-     the lender and links back to the request. */
-  function pickupCalendarForEmail(d) {
+     helpers near fmtPickupMoment. Each role's email carries its own
+     event description: the borrower's names the lender, the lender's
+     names the borrower, and both link back to the request. */
+  function pickupCalendarForEmail(d, party) {
     if (!d.pickupAt) return null;
     const base = d.siteUrl || (window.location.origin + window.location.pathname);
     return buildPickupCalendar({
       toolName: d.toolName,
       pickupAt: d.pickupAt,
       pickupLocation: d.pickupLocation,
-      description: "Lender: " + (d.ownerName || "The lender") +
+      description: (party === "lender"
+        ? "Borrower: " + (d.borrowerName || "The borrower")
+        : "Lender: " + (d.ownerName || "The lender")) +
         (d.requestId ? "\nRequest: " + base + "?request=" + d.requestId : ""),
-      uidPart: d.requestId || d.toolId || "request"
+      uidPart: (d.requestId || d.toolId || "request") + (party === "lender" ? "-lender" : "-borrower")
     });
   }
   function calendarEmailLines(cal) {
@@ -1879,9 +1920,39 @@ const notify = (() => {
       "An .ics calendar file is attached for Apple Calendar and other calendar apps."
     ];
   }
-  function composeCheckoutEmail(d) {
+  function composeCheckoutEmail(d, party) {
     const base = d.siteUrl || (window.location.origin + window.location.pathname);
     const link = base + "#tool-" + d.toolId;
+    const cal = pickupCalendarForEmail(d, party);
+    if (party === "lender") {
+      const lines = [
+        "Hello " + (d.ownerName || "member") + ",",
+        "",
+        "This confirms for you: " + d.borrowerName + " has picked up your " + d.toolName + " from the " + libraryLabel() + ", and the loan is now checked out.",
+        ""
+      ];
+      if (d.pickupAt) lines.push("Pickup: " + fmtDateTime(d.pickupAt));
+      if (d.pickupAt || d.pickupLocation) {
+        lines.push("Pickup spot: " + (d.pickupLocation || "The lender's home"));
+      }
+      lines.push(...calendarEmailLines(cal));
+      lines.push(
+        "Due back: " + (d.dueAt ? fmtDateTime(d.dueAt) : "see the library site"),
+        "Tool entry: " + link,
+        "",
+        "There is nothing you need to do. Either of you can mark it returned on the site when " + d.borrowerName + " brings it back.",
+        "",
+        librarySignoff()
+      );
+      const lenderMessage = {
+        to: d.ownerEmail || "",
+        cc: "",
+        subject: libraryLabel() + ": " + d.toolName + " picked up by " + d.borrowerName + ", due back " + (d.dueAt ? fmtDateTime(d.dueAt) : ""),
+        body: lines.join("\n")
+      };
+      if (cal) lenderMessage.icsAttachment = { filename: "pickup.ics", content: buildPickupIcs(cal) };
+      return lenderMessage;
+    }
     const lines = [
       "Hello " + d.borrowerName + ",",
       "",
@@ -1892,7 +1963,6 @@ const notify = (() => {
     if (d.pickupAt || d.pickupLocation) {
       lines.push("Pickup spot: " + (d.pickupLocation || "The lender's home"));
     }
-    const cal = pickupCalendarForEmail(d);
     lines.push(...calendarEmailLines(cal));
     lines.push(
       "Due back: " + (d.dueAt ? fmtDateTime(d.dueAt) : "see the library site"),
@@ -1903,8 +1973,8 @@ const notify = (() => {
       librarySignoff()
     );
     const message = {
-      to: d.borrowerEmail || d.ownerEmail || "",
-      cc: d.borrowerEmail && d.ownerEmail ? d.ownerEmail : "",
+      to: d.borrowerEmail || "",
+      cc: "",
       subject: libraryLabel() + ": " + d.toolName + " checked out, due back " + (d.dueAt ? fmtDateTime(d.dueAt) : ""),
       body: lines.join("\n")
     };
@@ -1915,9 +1985,37 @@ const notify = (() => {
      this note instead: the tool is reserved, here is the pickup spot and
      exact time, and the loan runs from the moment of pickup, so no due
      date is promised yet. */
-  function composeApprovedEmail(d) {
+  function composeApprovedEmail(d, party) {
     const base = d.siteUrl || (window.location.origin + window.location.pathname);
     const link = base + "#tool-" + d.toolId;
+    const cal = pickupCalendarForEmail(d, party);
+    if (party === "lender") {
+      const lines = [
+        "Hello " + (d.ownerName || "member") + ",",
+        "",
+        "This confirms for you: you approved " + d.borrowerName + "'s request to borrow your " + d.toolName + " from the " + libraryLabel() + ". The tool is reserved for them and waiting for pickup.",
+        ""
+      ];
+      if (d.pickupAt) lines.push("Pickup time: " + fmtDateTime(d.pickupAt));
+      if (d.pickupAt || d.pickupLocation) {
+        lines.push("Pickup spot: " + (d.pickupLocation || "The lender's home"));
+      }
+      lines.push(...calendarEmailLines(cal));
+      lines.push(
+        "The loan runs " + d.days + (d.days === 1 ? " day" : " days") + " from the moment " + d.borrowerName + " picks the tool up. When the pickup happens, mark it picked up on the site (or the borrower can confirm it) and we will email each of you the exact due date.",
+        "Tool entry: " + link,
+        "",
+        librarySignoff()
+      );
+      const lenderMessage = {
+        to: d.ownerEmail || "",
+        cc: "",
+        subject: libraryLabel() + ": " + d.toolName + " approved for " + d.borrowerName + ", waiting for pickup",
+        body: lines.join("\n")
+      };
+      if (cal) lenderMessage.icsAttachment = { filename: "pickup.ics", content: buildPickupIcs(cal) };
+      return lenderMessage;
+    }
     const lines = [
       "Hello " + d.borrowerName + ",",
       "",
@@ -1928,7 +2026,6 @@ const notify = (() => {
     if (d.pickupAt || d.pickupLocation) {
       lines.push("Pickup spot: " + (d.pickupLocation || "The lender's home"));
     }
-    const cal = pickupCalendarForEmail(d);
     lines.push(...calendarEmailLines(cal));
     lines.push(
       "Your loan runs " + d.days + (d.days === 1 ? " day" : " days") + " from the moment you pick the tool up. Once the lender marks it picked up, we will email you the exact due date.",
@@ -1937,8 +2034,8 @@ const notify = (() => {
       librarySignoff()
     );
     const message = {
-      to: d.borrowerEmail || d.ownerEmail || "",
-      cc: d.borrowerEmail && d.ownerEmail ? d.ownerEmail : "",
+      to: d.borrowerEmail || "",
+      cc: "",
       subject: libraryLabel() + ": " + d.toolName + " approved, waiting for pickup",
       body: lines.join("\n")
     };
@@ -1947,9 +2044,27 @@ const notify = (() => {
   }
   /* Phase 5.1: the lender marked the pickup as not picked up. The request
      is closed and the tool is back in the library. */
-  function composeNotPickedUpEmail(d) {
+  function composeNotPickedUpEmail(d, party) {
     const base = d.siteUrl || (window.location.origin + window.location.pathname);
     const link = base + "#tool-" + d.toolId;
+    if (party === "lender") {
+      const lines = [
+        "Hello " + (d.ownerName || "member") + ",",
+        "",
+        "This confirms for you: you marked " + d.borrowerName + "'s pickup of your " + d.toolName + " from the " + libraryLabel() + " as not picked up, so this request has been closed.",
+        "",
+        "The tool is back in the library and available for other members. There is nothing else you need to do.",
+        "Tool entry: " + link,
+        "",
+        librarySignoff()
+      ];
+      return {
+        to: d.ownerEmail || "",
+        cc: "",
+        subject: libraryLabel() + ": " + d.toolName + " pickup did not happen, request closed",
+        body: lines.join("\n")
+      };
+    }
     const lines = [
       "Hello " + d.borrowerName + ",",
       "",
@@ -1961,8 +2076,8 @@ const notify = (() => {
       librarySignoff()
     ];
     return {
-      to: d.borrowerEmail || d.ownerEmail || "",
-      cc: d.borrowerEmail && d.ownerEmail ? d.ownerEmail : "",
+      to: d.borrowerEmail || "",
+      cc: "",
       subject: libraryLabel() + ": " + d.toolName + " pickup did not happen",
       body: lines.join("\n")
     };
@@ -1972,9 +2087,32 @@ const notify = (() => {
      the borrower is pointed back at the catalog. A reason is included
      only when the lender typed one. No contact details appear in the
      body, per the standing privacy rule. */
-  function composeUnavailableEmail(d) {
+  function composeUnavailableEmail(d, party) {
     const base = d.siteUrl || (window.location.origin + window.location.pathname);
     const link = base + "#catalog";
+    if (party === "lender") {
+      const lines = [
+        "Hello " + (d.ownerName || "member") + ",",
+        "",
+        "This confirms for you: you marked your " + d.toolName + " from the " + libraryLabel() + " as no longer available, so " + d.borrowerName + "'s pickup has been cancelled and this request has been closed.",
+        ""
+      ];
+      if (d.reason) {
+        lines.push("Reason you gave: \"" + d.reason + "\"", "");
+      }
+      lines.push(
+        "Your listing stays in the library and the tool is available for other members. There is nothing else you need to do.",
+        "Tool entry: " + base + "#tool-" + d.toolId,
+        "",
+        librarySignoff()
+      );
+      return {
+        to: d.ownerEmail || "",
+        cc: "",
+        subject: libraryLabel() + ": " + d.toolName + " marked no longer available, pickup cancelled",
+        body: lines.join("\n")
+      };
+    }
     const lines = [
       "Hello " + d.borrowerName + ",",
       "",
@@ -1990,8 +2128,8 @@ const notify = (() => {
       librarySignoff()
     );
     return {
-      to: d.borrowerEmail || d.ownerEmail || "",
-      cc: d.borrowerEmail && d.ownerEmail ? d.ownerEmail : "",
+      to: d.borrowerEmail || "",
+      cc: "",
       subject: libraryLabel() + ": " + d.toolName + " is no longer available",
       body: lines.join("\n")
     };
@@ -1999,11 +2137,29 @@ const notify = (() => {
   /* Phase 5.1: the borrower released a request they no longer need, from
      a pending or waiting-for-pickup state. The lender hears that the
      tool is back in the library. */
-  function composeReleaseEmail(d) {
+  function composeReleaseEmail(d, party) {
     const base = d.siteUrl || (window.location.origin + window.location.pathname);
     const link = base + "#tool-" + d.toolId;
+    if (party === "borrower") {
+      const lines = [
+        "Hello " + d.borrowerName + ",",
+        "",
+        "This confirms for you: you cancelled your request for " + d.toolName + " from the " + libraryLabel() + ".",
+        "",
+        "The tool is back in the library and available for other members. There is nothing else you need to do.",
+        "Tool entry: " + link,
+        "",
+        librarySignoff()
+      ];
+      return {
+        to: d.borrowerEmail || "",
+        cc: "",
+        subject: libraryLabel() + ": your request for " + d.toolName + " has been cancelled",
+        body: lines.join("\n")
+      };
+    }
     const lines = [
-      "Hello,",
+      "Hello " + (d.ownerName || "member") + ",",
       "",
       d.borrowerName + " no longer needs " + d.toolName + " from the " + libraryLabel() + ", so their request has been cancelled.",
       "",
@@ -2013,8 +2169,8 @@ const notify = (() => {
       librarySignoff()
     ];
     return {
-      to: d.ownerEmail || d.borrowerEmail || "",
-      cc: d.borrowerEmail && d.ownerEmail ? d.borrowerEmail : "",
+      to: d.ownerEmail || "",
+      cc: "",
       subject: libraryLabel() + ": " + d.toolName + " request cancelled by the borrower",
       body: lines.join("\n")
     };
@@ -2156,33 +2312,23 @@ const notify = (() => {
     try { return await transport.send(message); }
     catch (e) { console.warn("notify: email send failed:", e); return { ok: false, error: String(e) }; }
   }
+  /* Role-specific delivery: compose one message per role and deliver
+     each as its own email to its own reader. A role with no email
+     address on file is skipped; the other role's email still goes
+     out. */
+  async function deliverPerRole(compose, details, label) {
+    const messages = ["borrower", "lender"].map(party => compose(details, party)).filter(m => m && m.to);
+    if (!messages.length) { console.log("[STUB EMAIL] " + label + " emails skipped, no email address on file."); return { ok: false, skipped: true }; }
+    const results = await Promise.all(messages.map(m => deliver(m)));
+    return { ok: results.every(r => r && r.ok), results: results };
+  }
   return {
-    sendBorrowRequestEmail(details) { return deliver(composeBorrowRequestEmail(details)); },
-    sendCheckoutEmail(details) {
-      const message = composeCheckoutEmail(details);
-      if (!message.to) { console.log("[STUB EMAIL] checkout email skipped, no email address on file."); return Promise.resolve({ ok: false, skipped: true }); }
-      return deliver(message);
-    },
-    sendApprovedEmail(details) {
-      const message = composeApprovedEmail(details);
-      if (!message.to) { console.log("[STUB EMAIL] approved email skipped, no email address on file."); return Promise.resolve({ ok: false, skipped: true }); }
-      return deliver(message);
-    },
-    sendNotPickedUpEmail(details) {
-      const message = composeNotPickedUpEmail(details);
-      if (!message.to) { console.log("[STUB EMAIL] not-picked-up email skipped, no email address on file."); return Promise.resolve({ ok: false, skipped: true }); }
-      return deliver(message);
-    },
-    sendUnavailableEmail(details) {
-      const message = composeUnavailableEmail(details);
-      if (!message.to) { console.log("[STUB EMAIL] unavailable email skipped, no email address on file."); return Promise.resolve({ ok: false, skipped: true }); }
-      return deliver(message);
-    },
-    sendReleaseEmail(details) {
-      const message = composeReleaseEmail(details);
-      if (!message.to) { console.log("[STUB EMAIL] release email skipped, no email address on file."); return Promise.resolve({ ok: false, skipped: true }); }
-      return deliver(message);
-    },
+    sendBorrowRequestEmail(details) { return deliverPerRole(composeBorrowRequestEmail, details, "borrow request"); },
+    sendCheckoutEmail(details) { return deliverPerRole(composeCheckoutEmail, details, "checkout"); },
+    sendApprovedEmail(details) { return deliverPerRole(composeApprovedEmail, details, "approved"); },
+    sendNotPickedUpEmail(details) { return deliverPerRole(composeNotPickedUpEmail, details, "not-picked-up"); },
+    sendUnavailableEmail(details) { return deliverPerRole(composeUnavailableEmail, details, "unavailable"); },
+    sendReleaseEmail(details) { return deliverPerRole(composeReleaseEmail, details, "release"); },
     /* TEMPORARY RESTORE (Nov 14, 2026): sendMemberJoinedEmail and
        sendReportEmail are live in the app again because the Phase 5.9
        server checker is not running yet. Remove both again when the
@@ -3018,10 +3164,15 @@ document.getElementById("borrowForm").addEventListener("submit", async e => {
   tool.status = "requested";
   if (!(await saveUserAction(snapshot))) return;
   modal.close(); e.target.reset(); render();
-  // Phase 2: email the owner about the new request (stub transport for now).
-  if (isEmail(tool.contact)) {
+  // Phase 2: email both sides about the new request, each with their
+  // own role-specific version (the lender reviews it, the borrower
+  // gets a confirmation that their request was sent).
+  if (isEmail(tool.contact) || isEmail(req.contact)) {
     notify.sendBorrowRequestEmail({
-      to: tool.contact,
+      to: isEmail(tool.contact) ? tool.contact : "",
+      ownerEmail: isEmail(tool.contact) ? tool.contact : "",
+      ownerName: tool.owner,
+      borrowerEmail: isEmail(req.contact) ? req.contact : "",
       toolName: tool.name,
       borrowerName: req.borrower,
       borrowerContact: req.contact,
@@ -3486,7 +3637,7 @@ document.getElementById("approveForm").addEventListener("submit", async e => {
    other side's button no longer exists. Only now does the loan clock
    start: the due date is the pickup moment plus the loan days from
    the request, and both parties get the checked-out email with that
-   due date (borrower addressed, lender copied). */
+   due date (each party gets their own role-specific version). */
 async function markPickedUp(r) {
   const t = state.tools.find(x => x.id === r.toolId);
   if (!t || r.status !== "approved" || (!canManageTool(t) && !isRequestBorrower(r))) return false;
@@ -3531,6 +3682,7 @@ async function markNotPickedUp(r) {
     notify.sendNotPickedUpEmail({
       borrowerEmail: isEmail(r.contact) ? r.contact : "",
       ownerEmail: isEmail(t.contact) ? t.contact : "",
+      ownerName: t.owner,
       toolName: t.name,
       toolId: t.id,
       borrowerName: r.borrower,
@@ -3580,6 +3732,7 @@ async function markUnavailable(r, reason) {
     notify.sendUnavailableEmail({
       borrowerEmail: isEmail(r.contact) ? r.contact : "",
       ownerEmail: isEmail(t.contact) ? t.contact : "",
+      ownerName: t.owner,
       toolName: t.name,
       toolId: t.id,
       borrowerName: r.borrower,
@@ -3622,6 +3775,7 @@ async function releaseRequest(r) {
     notify.sendReleaseEmail({
       borrowerEmail: isEmail(r.contact) ? r.contact : "",
       ownerEmail: isEmail(t.contact) ? t.contact : "",
+      ownerName: t.owner,
       toolName: t.name,
       toolId: t.id,
       borrowerName: r.borrower,
