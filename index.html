@@ -912,6 +912,18 @@ tailwind.config = {
 const SUPABASE_URL = "https://wosdfxvdsovlcahcszvv.supabase.co"; // valentine-tool-library project, filled Nov 13, 2026
 const SUPABASE_ANON_KEY = "sb_publishable_wGfrf12c6yeiqGtflBEIgA_FPNXEAu9"; // Supabase publishable (public) key, filled Nov 13, 2026
 const EMAIL_TRANSPORT = "resend"; // flipped Nov 13, 2026: /api/notify is deployed and RESEND_API_KEY is set in Vercel ("stub" = local outbox only)
+/* S32 (Dec 7, 2026): shared secret for the /api/notify endpoint. The
+   server checks the X-Notify-Secret header against its own
+   NOTIFY_SHARED_SECRET environment variable and refuses requests
+   without it. This client value is a SPEED BUMP, not true secrecy:
+   anyone can read it in the page source. It exists so casual abuse
+   and other websites cannot use the endpoint; the endpoint's origin
+   check (only toollendinglibrary.com hosts may call it from a
+   browser) is the other half of the lockdown. The checker scripts
+   use the same value from their own private environment.
+   PLACEHOLDER: set this to the real value at deploy time, matching
+   the Vercel NOTIFY_SHARED_SECRET env var, in the same deploy. */
+const NOTIFY_SHARED_SECRET = "0e2b71a8f83c1e121793d2d04363b501bd007ff9a7562f50";
 const ADMIN_EMAILS = ["david.snodgrass@gmail.com"]; // David, platform admin (filled Nov 13, 2026). This only gates visibility of the Admin section; real enforcement is the profiles table plus RLS in schema.sql.
 
 /* TERMS_TEXT: the terms and cookie note shown in the sign-up form.
@@ -2277,7 +2289,7 @@ const notify = (() => {
       async send(message) {
         const res = await fetch("/api/notify", {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: { "Content-Type": "application/json", "X-Notify-Secret": NOTIFY_SHARED_SECRET },
           body: JSON.stringify(message)
         });
         if (!res.ok) throw new Error("Notify endpoint returned " + res.status);
@@ -2323,7 +2335,17 @@ const notify = (() => {
     return { ok: results.every(r => r && r.ok), results: results };
   }
   return {
-    sendBorrowRequestEmail(details) { return deliverPerRole(composeBorrowRequestEmail, details, "borrow request"); },
+    /* S33 (Dec 7, 2026): explicit missing-recipient guard, matching
+       the other senders. When neither side of the request has an
+       email address, say so in the result instead of composing mail
+       to nobody; deliverPerRole also filters empty recipients. */
+    sendBorrowRequestEmail(details) {
+      const d = details || {};
+      const borrowerEmail = d.borrowerEmail || (d.borrowerContact && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(d.borrowerContact).trim()) ? String(d.borrowerContact).trim() : "");
+      const lenderEmail = d.ownerEmail || d.to || "";
+      if (!borrowerEmail && !lenderEmail) { console.log("[STUB EMAIL] borrow request emails skipped, no email address on file."); return Promise.resolve({ ok: false, skipped: true }); }
+      return deliverPerRole(composeBorrowRequestEmail, details, "borrow request");
+    },
     sendCheckoutEmail(details) { return deliverPerRole(composeCheckoutEmail, details, "checkout"); },
     sendApprovedEmail(details) { return deliverPerRole(composeApprovedEmail, details, "approved"); },
     sendNotPickedUpEmail(details) { return deliverPerRole(composeNotPickedUpEmail, details, "not-picked-up"); },
@@ -2338,6 +2360,12 @@ const notify = (() => {
     get emailOutbox() { return loadOutbox(); }
   };
 })();
+
+/* S33 (Dec 7, 2026): did the email for an action actually send?
+   Every flow that tells a member an email went out checks this
+   first; on failure the flow shows an honest notice that the action
+   saved but the email did not send, and never claims it did. */
+function emailSentOk(result) { return Boolean(result && result.ok); }
 
 let activeCategory = "All";
 let borrowToolId = null;
@@ -3167,8 +3195,9 @@ document.getElementById("borrowForm").addEventListener("submit", async e => {
   // Phase 2: email both sides about the new request, each with their
   // own role-specific version (the lender reviews it, the borrower
   // gets a confirmation that their request was sent).
+  let borrowEmailOk = null;
   if (isEmail(tool.contact) || isEmail(req.contact)) {
-    notify.sendBorrowRequestEmail({
+    borrowEmailOk = emailSentOk(await notify.sendBorrowRequestEmail({
       to: isEmail(tool.contact) ? tool.contact : "",
       ownerEmail: isEmail(tool.contact) ? tool.contact : "",
       ownerName: tool.owner,
@@ -3181,10 +3210,15 @@ document.getElementById("borrowForm").addEventListener("submit", async e => {
       pickupLabel: req.pickup,
       requestId: req.id,
       siteUrl: window.location.origin + window.location.pathname
-    });
+    }));
   }
-  toast("Request sent to " + tool.owner + ". We emailed them a link straight to your request.");
-  showActionNotice("success", "Borrow request sent", "Request sent to " + tool.owner + ". We emailed them a link straight to your request. Next, the lender approves it and sets the exact pickup time and place; watch your email and Requests and loans for the pickup details.");
+  if (borrowEmailOk === false) {
+    toast("Request sent to " + tool.owner + ", but the email could not be sent.");
+    showActionNotice("error", "Request saved, email not sent", "Your request was saved and " + tool.owner + " can see it in Requests and loans on the site, but the email about it could not be sent. Please let them know another way, or try again later.");
+  } else {
+    toast("Request sent to " + tool.owner + ". We emailed them a link straight to your request.");
+    showActionNotice("success", "Borrow request sent", "Request sent to " + tool.owner + ". We emailed them a link straight to your request. Next, the lender approves it and sets the exact pickup time and place; watch your email and Requests and loans for the pickup details.");
+  }
 });
 
 document.addEventListener("click", async e => {
@@ -3484,7 +3518,7 @@ async function libraryAdminRecipients(excludedEmail) {
 async function notifyAdminsOfMemberJoined(profile) {
   try {
     const recipients = await libraryAdminRecipients(profile && profile.email);
-    await Promise.all(recipients.map(to => notify.sendMemberJoinedEmail({
+    const joinResults = await Promise.all(recipients.map(to => notify.sendMemberJoinedEmail({
       to: to,
       memberName: (profile && profile.fullName) || "",
       memberEmail: (profile && profile.email) || "",
@@ -3493,6 +3527,7 @@ async function notifyAdminsOfMemberJoined(profile) {
       joinedAt: (profile && (profile.termsAcceptedAt || profile.createdAt)) || new Date().toISOString(),
       siteUrl: window.location.origin + window.location.pathname
     })));
+    if (joinResults.some(r => !r || !r.ok)) console.warn("Member joined email did not send to every admin:", joinResults);
   } catch (err) {
     console.warn("Member joined email failed:", err);
   }
@@ -3500,7 +3535,7 @@ async function notifyAdminsOfMemberJoined(profile) {
 async function notifyAdminsOfReport(report) {
   try {
     const recipients = await libraryAdminRecipients(report && report.reporterEmail);
-    await Promise.all(recipients.map(to => notify.sendReportEmail({
+    const reportResults = await Promise.all(recipients.map(to => notify.sendReportEmail({
       to: to,
       reportedName: (report && report.reportedName) || "",
       context: (report && report.context) || "",
@@ -3511,6 +3546,7 @@ async function notifyAdminsOfReport(report) {
       libraryName: libraryLabel(),
       siteUrl: window.location.origin + window.location.pathname
     })));
+    if (reportResults.some(r => !r || !r.ok)) console.warn("Report email did not send to every admin:", reportResults);
   } catch (err) {
     console.warn("Report email failed:", err);
   }
@@ -3612,8 +3648,9 @@ document.getElementById("approveForm").addEventListener("submit", async e => {
   if (!(await saveUserAction(snapshot))) return;
   approveModal.close();
   render();
+  let approveEmailOk = null;
   if (isEmail(r.contact) || isEmail(t.contact)) {
-    notify.sendApprovedEmail({
+    approveEmailOk = emailSentOk(await notify.sendApprovedEmail({
       borrowerEmail: isEmail(r.contact) ? r.contact : "",
       ownerEmail: isEmail(t.contact) ? t.contact : "",
       ownerName: t.owner,
@@ -3625,10 +3662,15 @@ document.getElementById("approveForm").addEventListener("submit", async e => {
       pickupAt: r.pickupAt,
       pickupLocation: r.pickupLocation,
       siteUrl: window.location.origin + window.location.pathname
-    });
+    }));
   }
-  toast("Approved. " + r.borrower + " has been emailed the pickup details.");
-  showActionNotice("success", "Request approved", "Approved. " + r.borrower + " has been emailed the pickup details. The tool is reserved and waiting for pickup; the loan starts when either of you marks it picked up.");
+  if (approveEmailOk === false) {
+    toast("Approved, but the email to " + r.borrower + " could not be sent.");
+    showActionNotice("error", "Request approved, email not sent", "The approval was saved and the tool is reserved and waiting for pickup, but the email to " + r.borrower + " could not be sent. They can see the pickup details in Requests and loans on the site; please let them know another way, or try again later.");
+  } else {
+    toast("Approved. " + r.borrower + " has been emailed the pickup details.");
+    showActionNotice("success", "Request approved", "Approved. " + r.borrower + " has been emailed the pickup details. The tool is reserved and waiting for pickup; the loan starts when either of you marks it picked up.");
+  }
 });
 
 /* Pickup confirmation: either side can confirm the pickup happened,
@@ -3649,8 +3691,9 @@ async function markPickedUp(r) {
   t.status = "onloan"; t.borrower = r.borrower; t.due = addDaysISO(todayISO(), r.days); t.dueAt = r.dueAt;
   if (!(await saveUserAction(snapshot))) return false;
   render();
+  let checkoutEmailOk = null;
   if (isEmail(r.contact) || isEmail(t.contact)) {
-    notify.sendCheckoutEmail({
+    checkoutEmailOk = emailSentOk(await notify.sendCheckoutEmail({
       borrowerEmail: isEmail(r.contact) ? r.contact : "",
       ownerEmail: isEmail(t.contact) ? t.contact : "",
       ownerName: t.owner,
@@ -3662,10 +3705,15 @@ async function markPickedUp(r) {
       pickupAt: r.pickupAt,
       pickupLocation: r.pickupLocation,
       siteUrl: window.location.origin + window.location.pathname
-    });
+    }));
   }
-  toast("Picked up. " + t.name + " is out on loan, due back " + fmtDateTime(r.dueAt) + ".");
-  showActionNotice("success", "Pickup confirmed", "Picked up. " + t.name + " is out on loan, due back " + fmtDateTime(r.dueAt) + ". Both sides have been emailed the loan details, and either side can mark it returned when it comes back.");
+  if (checkoutEmailOk === false) {
+    toast("Picked up. " + t.name + " is out on loan, due back " + fmtDateTime(r.dueAt) + ", but the loan email could not be sent.");
+    showActionNotice("error", "Pickup confirmed, email not sent", "The pickup was saved and " + t.name + " is out on loan, due back " + fmtDateTime(r.dueAt) + ", but the loan email could not be sent to one or both sides. The loan details are in Requests and loans on the site.");
+  } else {
+    toast("Picked up. " + t.name + " is out on loan, due back " + fmtDateTime(r.dueAt) + ".");
+    showActionNotice("success", "Pickup confirmed", "Picked up. " + t.name + " is out on loan, due back " + fmtDateTime(r.dueAt) + ". Both sides have been emailed the loan details, and either side can mark it returned when it comes back.");
+  }
 }
 
 /* Not picked up: the borrower never showed. The request closes in the
@@ -3678,8 +3726,9 @@ async function markNotPickedUp(r) {
   t.status = "available"; t.borrower = ""; t.due = ""; t.dueAt = "";
   if (!(await saveUserAction(snapshot))) return false;
   render();
+  let notPickedUpEmailOk = null;
   if (isEmail(r.contact) || isEmail(t.contact)) {
-    notify.sendNotPickedUpEmail({
+    notPickedUpEmailOk = emailSentOk(await notify.sendNotPickedUpEmail({
       borrowerEmail: isEmail(r.contact) ? r.contact : "",
       ownerEmail: isEmail(t.contact) ? t.contact : "",
       ownerName: t.owner,
@@ -3687,9 +3736,14 @@ async function markNotPickedUp(r) {
       toolId: t.id,
       borrowerName: r.borrower,
       siteUrl: window.location.origin + window.location.pathname
-    });
+    }));
   }
-  toast("Marked not picked up. " + t.name + " is back in the library.");
+  if (notPickedUpEmailOk === false) {
+    toast("Marked not picked up. " + t.name + " is back in the library, but the email about it could not be sent.");
+    showActionNotice("error", "Marked not picked up, email not sent", "The request was closed and " + t.name + " is back in the library, but the email about it could not be sent. The other side can see the closed request in Requests and loans on the site.");
+  } else {
+    toast("Marked not picked up. " + t.name + " is back in the library.");
+  }
 }
 
 /* No longer available: the lender cannot loan a tool that is waiting
@@ -3728,8 +3782,9 @@ async function markUnavailable(r, reason) {
   t.status = "available"; t.borrower = ""; t.due = ""; t.dueAt = "";
   if (!(await saveUserAction(snapshot))) return false;
   render();
+  let unavailableEmailOk = null;
   if (isEmail(r.contact) || isEmail(t.contact)) {
-    notify.sendUnavailableEmail({
+    unavailableEmailOk = emailSentOk(await notify.sendUnavailableEmail({
       borrowerEmail: isEmail(r.contact) ? r.contact : "",
       ownerEmail: isEmail(t.contact) ? t.contact : "",
       ownerName: t.owner,
@@ -3738,9 +3793,14 @@ async function markUnavailable(r, reason) {
       borrowerName: r.borrower,
       reason: r.unavailableReason,
       siteUrl: window.location.origin + window.location.pathname
-    });
+    }));
   }
-  toast("Marked no longer available. " + t.name + " is back in the library.");
+  if (unavailableEmailOk === false) {
+    toast("Marked no longer available. " + t.name + " is back in the library, but the email to the borrower could not be sent.");
+    showActionNotice("error", "Marked no longer available, email not sent", "The pickup was cancelled and " + t.name + " is back in the library, but the email to the borrower could not be sent. They can see the closed request in Requests and loans on the site; please let them know another way, or try again later.");
+  } else {
+    toast("Marked no longer available. " + t.name + " is back in the library.");
+  }
   return true;
 }
 
@@ -3771,8 +3831,9 @@ async function releaseRequest(r) {
   if (t.status === "requested" || t.status === "awaiting") { t.status = "available"; t.borrower = ""; t.due = ""; t.dueAt = ""; }
   if (!(await saveUserAction(snapshot))) return false;
   render();
+  let releaseEmailOk = null;
   if (isEmail(r.contact) || isEmail(t.contact)) {
-    notify.sendReleaseEmail({
+    releaseEmailOk = emailSentOk(await notify.sendReleaseEmail({
       borrowerEmail: isEmail(r.contact) ? r.contact : "",
       ownerEmail: isEmail(t.contact) ? t.contact : "",
       ownerName: t.owner,
@@ -3780,9 +3841,14 @@ async function releaseRequest(r) {
       toolId: t.id,
       borrowerName: r.borrower,
       siteUrl: window.location.origin + window.location.pathname
-    });
+    }));
   }
-  toast("Request cancelled. " + t.name + " is back in the library.");
+  if (releaseEmailOk === false) {
+    toast("Request cancelled. " + t.name + " is back in the library, but the email about it could not be sent.");
+    showActionNotice("error", "Request cancelled, email not sent", "Your request was cancelled and " + t.name + " is back in the library, but the email about it could not be sent. The lender can see the cancelled request in Requests and loans on the site.");
+  } else {
+    toast("Request cancelled. " + t.name + " is back in the library.");
+  }
 }
 
 /* Phase 5.6: report a member to the library admin. Entry points are
