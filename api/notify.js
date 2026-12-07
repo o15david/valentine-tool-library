@@ -40,11 +40,28 @@
                      "Tool Lending Library <notifications@toollendinglibrary.com>"
                      The domain must be verified in Resend for real sends.
 
-   Security posture: this is a neighborhood tool library notice sender.
+   Security posture (S32, Dec 7, 2026): this endpoint is locked down.
    It only sends mail composed by the app (the plain text as given,
    plus the branded HTML part built from that same text), caps field sizes,
    sends to at most one To and one Cc address per call, and never echoes
-   the API key. Tighten with a shared secret header if abuse appears. */
+   any key or secret. Two gates run before anything is sent:
+   (1) Shared secret: when the NOTIFY_SHARED_SECRET environment variable
+   is set on the server, every request must carry that exact value in
+   the X-Notify-Secret header, or it is refused with 403 and nothing
+   sends. When the variable is not set, the gate is open (local tests
+   run that way with a test secret, or with none). The browser app
+   sends the value from a constant in index.html; that constant is a
+   SPEED BUMP, not true secrecy, because anyone can read the page
+   source. The checker scripts send the value from their own
+   NOTIFY_SHARED_SECRET environment variable, which is genuinely
+   private. (2) Origin: when a request carries an Origin or Referer
+   header, its host must be toollendinglibrary.com or one of its
+   subdomains, or the request is refused with 403. Requests with no
+   Origin or Referer at all (the server-side checker scripts, the
+   tests) pass this gate; browsers always send one, so a web page on
+   any other site cannot use this endpoint. Together the two gates
+   meet the S32 acceptance test: a request with no secret is refused
+   and sends nothing, and every normal library email still sends. */
 
 const RESEND_ENDPOINT = "https://api.resend.com/emails";
 const DEFAULT_FROM = "Tool Lending Library <notifications@toollendinglibrary.com>";
@@ -165,11 +182,44 @@ function readBody(req) {
   });
 }
 
+/* S32 gate 1: the shared secret. Fails closed only when the server
+   has NOTIFY_SHARED_SECRET set; with no server value there is nothing
+   to check against, so local and test runs pass. */
+function notifySecretOk(req) {
+  const expected = process.env.NOTIFY_SHARED_SECRET || "";
+  if (!expected) return true;
+  const headers = (req && req.headers) || {};
+  const got = headers["x-notify-secret"] || headers["X-Notify-Secret"] || "";
+  return typeof got === "string" && got.length > 0 && got === expected;
+}
+
+/* S32 gate 2: the caller's origin. Only applies when the request
+   actually carries an Origin or Referer (browsers always do for
+   fetch calls); the host must be the platform domain or a library
+   subdomain of it. */
+function notifyOriginOk(req) {
+  const headers = (req && req.headers) || {};
+  const source = headers.origin || headers.referer || headers.Referer || "";
+  if (!source) return true;
+  let host = "";
+  try { host = new URL(source).hostname.toLowerCase(); } catch (e) { return false; }
+  return host === "toollendinglibrary.com" || host.endsWith(".toollendinglibrary.com");
+}
+
 async function notifyHandler(req, res) {
   res.setHeader("Content-Type", "application/json");
 
   if (req.method !== "POST") {
     res.status(405).json({ ok: false, error: "Method not allowed" });
+    return;
+  }
+
+  if (!notifySecretOk(req)) {
+    res.status(403).json({ ok: false, error: "Forbidden" });
+    return;
+  }
+  if (!notifyOriginOk(req)) {
+    res.status(403).json({ ok: false, error: "Forbidden" });
     return;
   }
 
@@ -248,5 +298,7 @@ module.exports.buildEmailHtml = buildEmailHtml;
 module.exports.escapeHtml = escapeHtml;
 module.exports.resolveBrand = resolveBrand;
 module.exports.resolveIcsAttachment = resolveIcsAttachment;
+module.exports.notifySecretOk = notifySecretOk;
+module.exports.notifyOriginOk = notifyOriginOk;
 module.exports.PLATFORM_LOGO_URL = PLATFORM_LOGO_URL;
 module.exports.DEFAULT_LIBRARY_NAME = DEFAULT_LIBRARY_NAME;
