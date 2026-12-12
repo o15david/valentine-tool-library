@@ -2192,14 +2192,11 @@ const notify = (() => {
      gives their email, home address, and the join time. The address is
      included only for admins, so they can confirm the member lives in
      the library's area and is part of the community, and for safety.
-     TEMPORARY RESTORE (Nov 14, 2026): Phase 5.9 moved this send to
-     notifications_check.js, but that checker has no cron and its
-     stamp columns do not exist yet, so the in-app send below is live
-     again. When the server-side checker bundle lands (service key,
-     stamp columns, and its cron), REMOVE the in-app join send again
-     or admins will get duplicates. The checker's
-     composeMemberJoinedEmail mirrors this text exactly; keep the two
-     in step. */
+     Phase 5.9: this composer stays in the page as the reference
+     wording only; the page no longer sends it. The server-side
+     notifications_check.js carries its own composeMemberJoinedEmail
+     mirroring this text exactly and owns delivery; keep the two in
+     step. */
   function composeMemberJoinedEmail(d) {
     const base = d.siteUrl || (window.location.origin + window.location.pathname);
     const lines = [
@@ -2232,13 +2229,11 @@ const notify = (() => {
      note carries the reporter's name and email, who was reported, the
      context the report came from, and the reporter's message verbatim,
      so the admin can act from the member list below it.
-     TEMPORARY RESTORE (Nov 14, 2026): Phase 5.9 moved this send to
-     notifications_check.js, but that checker has no cron and its
-     stamp columns do not exist yet, so the in-app send below is live
-     again. When the server-side checker bundle lands (service key,
-     stamp columns, and its cron), REMOVE the in-app report send again
-     or admins will get duplicates. The checker's composeReportEmail
-     mirrors this text exactly; keep the two in step. */
+     Phase 5.9: this composer stays in the page as the reference
+     wording only; the page no longer sends it. The server-side
+     notifications_check.js carries its own composeReportEmail
+     mirroring this text exactly and owns delivery; keep the two in
+     step. */
   function composeReportEmail(d) {
     const base = d.siteUrl || (window.location.origin + window.location.pathname);
     const lines = [
@@ -2351,12 +2346,10 @@ const notify = (() => {
     sendNotPickedUpEmail(details) { return deliverPerRole(composeNotPickedUpEmail, details, "not-picked-up"); },
     sendUnavailableEmail(details) { return deliverPerRole(composeUnavailableEmail, details, "unavailable"); },
     sendReleaseEmail(details) { return deliverPerRole(composeReleaseEmail, details, "release"); },
-    /* TEMPORARY RESTORE (Nov 14, 2026): sendMemberJoinedEmail and
-       sendReportEmail are live in the app again because the Phase 5.9
-       server checker is not running yet. Remove both again when the
-       checker bundle lands, or admins will get duplicates. */
-    sendMemberJoinedEmail(details) { return deliver(composeMemberJoinedEmail(details)); },
-    sendReportEmail(details) { return deliver(composeReportEmail(details)); },
+    /* Phase 5.9: there are deliberately no sendMemberJoinedEmail or
+       sendReportEmail wrappers here. notifications_check.js owns
+       those two sends; the composers above stay in the page as the
+       reference wording only. */
     get emailOutbox() { return loadOutbox(); }
   };
 })();
@@ -3487,74 +3480,17 @@ function applyIdentityToForms() {
     contactInput.readOnly = signedIn;
   }
 }
-/* TEMPORARY RESTORE (Nov 14, 2026): Phase 5.5 sent the admin join
-   email from this browser, Phase 5.9 moved it to the server side
-   notifications_check.js, and this restore makes the in-app send live
-   again because the checker bundle is not running yet (no cron, and
-   its stamp columns do not exist). When that bundle lands (service
-   key, migration-phase5-9.sql stamp columns, and a notifications
-   cron), REMOVE these in-app join and report sends again or admins
-   will receive duplicates. Recipient resolution matches the checker:
-   the library's active admin profiles plus ADMIN_EMAILS, deduplicated
-   case-insensitively, with the joiner or reporter excluded. Every
-   send is failure-wrapped: an email problem never breaks sign-up or
-   a report filing. */
-async function libraryAdminRecipients(excludedEmail) {
-  const excluded = String(excludedEmail || "").trim().toLowerCase();
-  const seen = new Map();
-  const add = raw => {
-    const email = String(raw || "").trim();
-    if (email && isEmail(email) && email.toLowerCase() !== excluded) seen.set(email.toLowerCase(), email);
-  };
-  try {
-    const profiles = await store.listProfiles();
-    (profiles || []).filter(p => p && p.status === "active" && p.role === "admin").forEach(p => add(p.email));
-  } catch (err) {
-    console.warn("Admin recipient lookup failed:", err);
-  }
-  ADMIN_EMAILS.forEach(add);
-  return Array.from(seen.values());
-}
-async function notifyAdminsOfMemberJoined(profile) {
-  try {
-    const recipients = await libraryAdminRecipients(profile && profile.email);
-    const joinResults = await Promise.all(recipients.map(to => notify.sendMemberJoinedEmail({
-      to: to,
-      memberName: (profile && profile.fullName) || "",
-      memberEmail: (profile && profile.email) || "",
-      memberAddress: (profile && profile.address) || "",
-      libraryName: libraryLabel(),
-      joinedAt: (profile && (profile.termsAcceptedAt || profile.createdAt)) || new Date().toISOString(),
-      siteUrl: window.location.origin + window.location.pathname
-    })));
-    if (joinResults.some(r => !r || !r.ok)) console.warn("Member joined email did not send to every admin:", joinResults);
-  } catch (err) {
-    console.warn("Member joined email failed:", err);
-  }
-}
-async function notifyAdminsOfReport(report) {
-  try {
-    const recipients = await libraryAdminRecipients(report && report.reporterEmail);
-    const reportResults = await Promise.all(recipients.map(to => notify.sendReportEmail({
-      to: to,
-      reportedName: (report && report.reportedName) || "",
-      context: (report && report.context) || "",
-      reporterName: (report && report.reporterName) || "",
-      reporterEmail: (report && report.reporterEmail) || "",
-      filedAt: (report && report.createdAt) || new Date().toISOString(),
-      message: (report && report.message) || "",
-      libraryName: libraryLabel(),
-      siteUrl: window.location.origin + window.location.pathname
-    })));
-    if (reportResults.some(r => !r || !r.ok)) console.warn("Report email did not send to every admin:", reportResults);
-  } catch (err) {
-    console.warn("Report email failed:", err);
-  }
-}
+/* Phase 5.9: the admin member-joined and member-report emails are
+   sent by the server-side notifications_check.js, not from this
+   browser. The saved profile (in the handler below) and the saved
+   report are the records; the checker resolves the same recipients
+   (the library's active admin profiles plus ADMIN_EMAILS, with the
+   joiner or reporter excluded) and sends from those records, so
+   closing this tab after saving loses nothing. The two composers
+   stay in the page above as the reference wording. */
 document.getElementById("signupForm").addEventListener("submit", async e => {
   e.preventDefault();
   if (!currentUser) return;
-  const wasComplete = signupComplete();
   const fullName = document.getElementById("signupName").value.trim();
   const address = document.getElementById("signupAddress").value.trim();
   if (!fullName || !address) {
@@ -3587,10 +3523,9 @@ document.getElementById("signupForm").addEventListener("submit", async e => {
   try {
     currentProfile = await store.upsertProfile(profile);
     anyProfile = currentProfile;
-    /* Exactly once per completed join: only a submit that takes the
-       profile from incomplete to complete emails the admins. A later
-       save of an already complete profile sends nothing. */
-    if (!wasComplete) await notifyAdminsOfMemberJoined(currentProfile);
+    /* The saved profile is the record. Phase 5.9: the admin join
+       email is sent by notifications_check.js from this record, not
+       from this browser, so no email is sent here. */
     syncCookieBannerWithProfile();
   } catch (err) {
     console.warn("Sign-up save failed:", err);
@@ -3894,12 +3829,10 @@ async function resolveReportedUserId(identityEmail) {
   } catch (e) { return ""; }
 }
 /* The saved report is the record; the admin email is a notification
-   about it. TEMPORARY RESTORE (Nov 14, 2026): the Phase 5.6 in-app
-   send is live again because the Phase 5.9 server checker is not
-   running yet. The send below is failure-wrapped, so a mail problem
-   can never undo a filing or block its confirmation. When the
-   checker bundle lands, remove the in-app send again to avoid
-   duplicate admin emails. */
+   about it. Phase 5.9: that email is sent by the server-side
+   notifications_check.js from this record, not from this browser,
+   so no email is sent here and no mail problem can undo a filing or
+   block its confirmation. */
 const reportModal = document.getElementById("reportModal");
 let reportDraft = null;
 async function openReport(target) {
@@ -3963,7 +3896,6 @@ document.getElementById("reportForm").addEventListener("submit", async e => {
   reportModal.close();
   messageEl.value = "";
   reportDraft = null;
-  await notifyAdminsOfReport(report);
   toast("Your report has been sent to the library admin.");
   showActionNotice("success", "Report sent", "Your report has been sent to the library admin. The member you reported is not told about it, and the admin can review it from the Admin area.");
   if (isAdminUser()) renderAdmin();
